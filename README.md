@@ -23,6 +23,7 @@ python scaffold.py
 - [x] **11.** next_scale_loss
 - [x] **12.** var_generate
 - [x] **13.** edit_masks
+- [x] **14.** raster_generate
 
 ---
 

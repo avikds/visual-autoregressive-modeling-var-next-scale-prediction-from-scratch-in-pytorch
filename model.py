@@ -1513,3 +1513,131 @@ def edit_masks(pixel_mask, sizes, image_size=16):
     # Return all multi-scale boolean generation masks.
     return masks
 
+# Step 14 - raster_generate
+def raster_generate(model, Z, labels, L, top_k, generator):
+    """
+    Generate tokens sequentially using raster-scan autoregressive
+    generation.
+
+    At every step, the model receives the codebook embeddings of
+    all previously generated tokens and predicts the next token.
+
+    Args:
+        model: Trained VARTransformer used with an ordinary
+               causal attention mask.
+        Z: Shared codebook of shape (V, C).
+        labels: Integer class labels of shape (B,).
+        L: Total number of tokens to generate.
+        top_k: Number of highest-scoring vocabulary entries
+               retained during sampling.
+        generator: PyTorch random number generator.
+
+    Returns:
+        Generated token sequence of shape (B, L),
+        with dtype torch.int64.
+    """
+
+    # Validate the codebook.
+    if Z.ndim != 2:
+        raise ValueError("Z must have shape (V, C).")
+
+    # Validate the class labels.
+    if labels.ndim != 1:
+        raise ValueError("labels must have shape (B,).")
+
+    if labels.dtype != torch.long:
+        raise ValueError("labels must have dtype torch.int64.")
+
+    # Validate the sequence length.
+    if not isinstance(L, int) or isinstance(L, bool) or L <= 0:
+        raise ValueError("L must be a positive integer.")
+
+    # Validate the top-k parameter.
+    if not isinstance(top_k, int) or isinstance(top_k, bool):
+        raise TypeError("top_k must be an integer.")
+
+    if not 1 <= top_k <= Z.shape[0]:
+        raise ValueError("top_k must be between 1 and the vocabulary size.")
+
+    # Determine the batch size.
+    B = labels.shape[0]
+
+    # Initialize an empty token sequence.
+    # Tokens will be appended one at a time.
+    # Shape: (B, 0), dtype: torch.int64.
+    x = torch.empty(
+        (B, 0),
+        dtype=torch.long,
+        device=Z.device
+    )
+
+    # Construct the standard lower-triangular causal attention mask.
+    #
+    # Each position can attend to itself and all earlier positions,
+    # but cannot attend to future positions.
+    #
+    # Shape: (L, L).
+    mask = torch.ones(
+        (L, L),
+        dtype=torch.bool,
+        device=Z.device
+    ).tril()
+
+    # Autoregressive generation does not require gradient computation.
+    with torch.no_grad():
+
+        # Generate exactly L tokens, one token per iteration.
+        for t in range(L):
+
+            # Step 1: Construct the input from previously generated tokens.
+            if t == 0:
+
+                # The first prediction uses only the class start token.
+                inputs = None
+
+            else:
+
+                # Look up the codebook vectors of all previous tokens.
+                #
+                # Shape: (B, t, C).
+                inputs = Z[x]
+
+            # Step 2: Perform one Transformer forward call.
+            #
+            # The output contains predictions for the start token
+            # and all previous-token input positions.
+            #
+            # Shape: (B, t + 1, V).
+            logits = model(
+                inputs,
+                labels,
+                mask
+            )
+
+            # Step 3: Keep only the logits of the final position.
+            # These logits predict the next token.
+            #
+            # Shape: (B, V).
+            next_logits = logits[:, -1, :]
+
+            # Step 4: Sample one token per batch item using top-k sampling.
+            #
+            # Shape: (B,).
+            next_token = topk_sample(
+                next_logits,
+                top_k,
+                generator
+            )
+
+            # Step 5: Append the newly generated token.
+            #
+            # Shape changes from (B, t) to (B, t + 1).
+            x = torch.cat(
+                [x, next_token.unsqueeze(1)],
+                dim=1
+            )
+
+    # Return the complete raster-scan token sequence.
+    # Shape: (B, L), dtype: torch.int64.
+    return x
+
