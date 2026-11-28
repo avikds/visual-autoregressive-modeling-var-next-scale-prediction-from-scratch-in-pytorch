@@ -166,3 +166,104 @@ def lookup(Z, r):
     # Shape: (B, C, h, w).
     return features.permute(0, 3, 1, 2).contiguous()
 
+# Step 3 - msvq_encode
+def msvq_encode(f, Z, phis, sizes):
+    """
+    Multi-scale residual vector quantization encoding.
+
+    Args:
+        f: Encoder feature map of shape (B, C, H, H).
+        Z: Shared codebook of shape (V, C).
+        phis: List of K callable transformations. Each maps
+              (B, C, H, H) to (B, C, H, H).
+        sizes: Increasing list of K spatial resolutions,
+               with sizes[-1] equal to H.
+
+    Returns:
+        R: List of K token maps, where each r_k has shape
+           (B, h_k, h_k).
+        residual: Final residual feature map of shape
+                  (B, C, H, H).
+    """
+
+    # Validate the input feature map.
+    if f.ndim != 4:
+        raise ValueError("f must have shape (B, C, H, H).")
+
+    B, C, H, W = f.shape
+
+    if H != W:
+        raise ValueError("The feature map must have square spatial dimensions.")
+
+    # Ensure the codebook has the correct number of feature channels.
+    if Z.ndim != 2 or Z.shape[1] != C:
+        raise ValueError("Z must have shape (V, C), matching the feature channels.")
+
+    # Ensure that every scale has a corresponding transformation.
+    if len(phis) != len(sizes):
+        raise ValueError("The number of phis must match the number of scales.")
+
+    if len(sizes) == 0:
+        raise ValueError("At least one scale must be provided.")
+
+    if sizes[-1] != H:
+        raise ValueError("The final scale size must equal the feature map size H.")
+
+    # Validate that the scales are positive and strictly increasing.
+    if any(not isinstance(s, int) or isinstance(s, bool) or s <= 0
+           for s in sizes):
+        raise ValueError("All scale sizes must be positive integers.")
+
+    if any(sizes[k] >= sizes[k + 1] for k in range(len(sizes) - 1)):
+        raise ValueError("Scale sizes must be strictly increasing.")
+
+    # Store the token maps generated at each scale.
+    R = []
+
+    # The current residual initially equals the encoder feature map.
+    residual = f
+
+    # Process the scales from coarsest to finest.
+    for k, (size, phi_k) in enumerate(zip(sizes, phis)):
+
+        # Step 1: Resize the current residual to the resolution
+        # of the current scale.
+        # Shape: (B, C, h_k, h_k).
+        resized_residual = resize_map(residual, size)
+
+        # Quantize the resized residual using the shared codebook.
+        # Shape: (B, h_k, h_k).
+        r_k = quantize(resized_residual, Z)
+
+        # Store the token map for this scale.
+        R.append(r_k)
+
+        # Step 2: Look up the codebook vectors corresponding
+        # to the generated token indices.
+        # Shape: (B, C, h_k, h_k).
+        z_k = lookup(Z, r_k)
+
+        # Resize the quantized feature map back to the original
+        # feature map resolution H x H.
+        # Shape: (B, C, H, H).
+        z_k = resize_map(z_k, H)
+
+        # Step 3: Apply the scale-specific transformation phi_k.
+        # Each transformation preserves the original feature shape.
+        reconstructed_scale = phi_k(z_k)
+
+        # Validate the transformation output.
+        if reconstructed_scale.shape != residual.shape:
+            raise ValueError(
+                f"phi_{k + 1} must return a tensor of shape "
+                f"{tuple(residual.shape)}, but returned "
+                f"{tuple(reconstructed_scale.shape)}."
+            )
+
+        # Subtract the reconstructed contribution of the current
+        # scale from the residual before processing the next scale.
+        residual = residual - reconstructed_scale
+
+    # Return all scale-wise token maps and the final residual.
+    return R, residual
+

@@ -12,6 +12,7 @@ python scaffold.py
 
 - [x] **1.** resize_map
 - [x] **2.** quantize
+- [x] **3.** msvq_encode
 
 ---
 
