@@ -1406,3 +1406,110 @@ def var_generate(model, vq, labels, top_k, generator, known=None, gen_masks=None
     # Return all generated multi-scale token maps.
     return R
 
+# Step 13 - edit_masks
+def edit_masks(pixel_mask, sizes, image_size=16):
+    """
+    Convert a pixel-level generation mask into multi-scale token masks.
+
+    Args:
+        pixel_mask: Boolean tensor of shape (B, S, S).
+                    True indicates pixels that should be generated.
+        sizes: List of K increasing spatial resolutions.
+               The final size represents the latent resolution H.
+        image_size: Original image side length (default: 16).
+
+    Returns:
+        A list of K boolean tensors.
+
+        Each mask has shape (B, h_k, h_k), where a token is True
+        if any pixel covered by that token is True in pixel_mask.
+        Otherwise, the token is False and should be teacher-forced.
+    """
+
+    # Validate the pixel mask dimensions.
+    if pixel_mask.ndim != 3:
+        raise ValueError(
+            "pixel_mask must have shape (B, image_size, image_size)."
+        )
+
+    # Ensure the input mask contains boolean values.
+    if pixel_mask.dtype != torch.bool:
+        raise ValueError("pixel_mask must have boolean dtype.")
+
+    # Validate the image size.
+    if not isinstance(image_size, int) or isinstance(image_size, bool):
+        raise TypeError("image_size must be a positive integer.")
+
+    if image_size <= 0:
+        raise ValueError("image_size must be a positive integer.")
+
+    # Ensure the pixel mask matches the specified image dimensions.
+    B, S, W = pixel_mask.shape
+
+    if S != image_size or W != image_size:
+        raise ValueError(
+            "pixel_mask dimensions must match image_size."
+        )
+
+    # Validate the scale configuration.
+    sizes = list(sizes)
+
+    if len(sizes) == 0:
+        raise ValueError("At least one scale must be provided.")
+
+    if any(not isinstance(h, int) or isinstance(h, bool) or h <= 0
+           for h in sizes):
+        raise ValueError("All scale sizes must be positive integers.")
+
+    if any(sizes[k] >= sizes[k + 1] for k in range(len(sizes) - 1)):
+        raise ValueError("Scale sizes must be strictly increasing.")
+
+    # The final scale represents the latent feature-map resolution.
+    H = sizes[-1]
+
+    # The image must divide evenly into latent cells.
+    if image_size % H != 0:
+        raise ValueError(
+            "image_size must be divisible by the latent resolution H."
+        )
+
+    # Store the generated token masks for all scales.
+    masks = []
+
+    # Process each scale independently.
+    for h_k in sizes:
+
+        # Ensure that the current scale divides the latent resolution.
+        if H % h_k != 0:
+            raise ValueError(
+                f"Scale size {h_k} must divide latent resolution {H}."
+            )
+
+        # Calculate the number of original image pixels covered
+        # by each token along one spatial dimension.
+        factor = image_size // h_k
+
+        # Divide the pixel mask into non-overlapping blocks.
+        #
+        # Original shape: (B, image_size, image_size)
+        # Reshaped shape: (B, h_k, factor, h_k, factor)
+        blocks = pixel_mask.reshape(
+            B,
+            h_k,
+            factor,
+            h_k,
+            factor
+        )
+
+        # A token is marked True if ANY pixel in its block is True.
+        # Reduce the two block dimensions (factor, factor).
+        #
+        # Resulting shape: (B, h_k, h_k).
+        scale_mask = blocks.any(dim=(2, 4))
+
+        # Store the mask corresponding to the current scale.
+        masks.append(scale_mask)
+
+    # Return all multi-scale boolean generation masks.
+    return masks
+

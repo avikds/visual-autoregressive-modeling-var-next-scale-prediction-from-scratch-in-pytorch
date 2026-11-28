@@ -22,6 +22,7 @@ python scaffold.py
 - [x] **10.** VARTransformer
 - [x] **11.** next_scale_loss
 - [x] **12.** var_generate
+- [x] **13.** edit_masks
 
 ---
 
