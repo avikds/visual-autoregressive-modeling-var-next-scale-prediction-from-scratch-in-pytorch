@@ -672,3 +672,122 @@ def scale_inputs(R, Z, phis, sizes):
     # Final shape: (B, n, C).
     return torch.cat(inputs, dim=1)
 
+# Step 8 - QKNormAttention
+class QKNormAttention(nn.Module):
+    """
+    Multi-head self-attention with normalized queries and keys.
+
+    Each attention head has a learnable temperature parameter
+    that controls the magnitude of its attention scores.
+    """
+
+    def __init__(self, width, heads):
+        super().__init__()
+
+        # Validate the attention configuration.
+        if heads <= 0:
+            raise ValueError("heads must be a positive integer.")
+
+        if width <= 0 or width % heads != 0:
+            raise ValueError("width must be positive and divisible by heads.")
+
+        # Store the attention configuration.
+        self.heads = heads
+        self.width = width
+        self.head_dim = width // heads
+
+        # Combined linear projection for queries, keys, and values.
+        # Output dimension: 3 * width.
+        self.qkv = nn.Linear(width, 3 * width)
+
+        # Output projection after concatenating all attention heads.
+        self.proj = nn.Linear(width, width)
+
+        # Learnable log-scale parameter for each attention head.
+        # Initialized so that exp(log_scale) = 4.0.
+        self.log_scale = nn.Parameter(
+            torch.full((heads, 1, 1), math.log(4.0))
+        )
+
+    def forward(self, x, mask=None):
+        """
+        Apply multi-head self-attention with QK normalization.
+
+        Args:
+            x: Input tensor of shape (B, L, width).
+            mask: Optional boolean attention mask of shape (L, L).
+                  True indicates that attention is permitted.
+
+        Returns:
+            Output tensor of shape (B, L, width).
+        """
+
+        # Validate the input tensor.
+        if x.ndim != 3:
+            raise ValueError("x must have shape (B, L, width).")
+
+        B, L, width = x.shape
+
+        if width != self.width:
+            raise ValueError("Input width does not match the attention width.")
+
+        # Step 1: Generate queries, keys, and values.
+        # Each has shape (B, L, width).
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+
+        # Step 2: Divide each projection into multiple attention heads.
+        # Reshape: (B, L, heads, head_dim).
+        # Transpose: (B, heads, L, head_dim).
+        q = q.reshape(B, L, self.heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(B, L, self.heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(B, L, self.heads, self.head_dim).transpose(1, 2)
+
+        # Step 3: Normalize queries and keys to unit-length vectors.
+        # Normalization is performed along the head dimension.
+        q = F.normalize(q, p=2, dim=-1)
+        k = F.normalize(k, p=2, dim=-1)
+
+        # Step 4: Calculate attention scores using cosine similarity.
+        # Shape: (B, heads, L, L).
+        scores = torch.matmul(q, k.transpose(-2, -1))
+
+        # Apply the learnable temperature independently to each head.
+        scores = scores * self.log_scale.exp()
+
+        # Step 5: Apply the block-wise causal attention mask.
+        if mask is not None:
+
+            if mask.shape != (L, L):
+                raise ValueError("mask must have shape (L, L).")
+
+            if mask.dtype != torch.bool:
+                raise ValueError("mask must be a boolean tensor.")
+
+            # True means attention is allowed.
+            # False positions receive negative infinity.
+            mask = mask.to(device=scores.device)
+
+            scores = scores.masked_fill(
+                ~mask.unsqueeze(0).unsqueeze(0),
+                float("-inf")
+            )
+
+        # Step 6: Normalize attention scores across key positions.
+        # Shape: (B, heads, L, L).
+        attn = torch.softmax(scores, dim=-1)
+
+        # Step 7: Calculate the weighted sum of value vectors.
+        # Shape: (B, heads, L, head_dim).
+        out = torch.matmul(attn, v)
+
+        # Step 8: Concatenate all attention heads.
+        # Transpose back to (B, L, heads, head_dim).
+        out = out.transpose(1, 2).contiguous()
+
+        # Merge the attention heads into the original width.
+        # Shape: (B, L, width).
+        out = out.reshape(B, L, self.width)
+
+        # Step 9: Apply the final output projection.
+        return self.proj(out)
+
