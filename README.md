@@ -20,6 +20,7 @@ python scaffold.py
 - [x] **8.** QKNormAttention
 - [x] **9.** AdaLNBlock
 - [x] **10.** VARTransformer
+- [x] **11.** next_scale_loss
 
 ---
 

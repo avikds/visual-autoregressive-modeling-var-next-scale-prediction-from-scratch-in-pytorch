@@ -1091,3 +1091,79 @@ class VARTransformer(nn.Module):
 
         return logits
 
+# Step 11 - next_scale_loss
+def next_scale_loss(logits, R):
+    """
+    Calculate the next-scale prediction cross-entropy losses.
+
+    Args:
+        logits: Predicted token logits of shape (B, L, V),
+                where L is the total number of token positions
+                across all scales and V is the vocabulary size.
+
+        R: List of target token maps [r_1, r_2, ..., r_K].
+           Each token map has shape (B, h_k, h_k) and dtype int64.
+
+    Returns:
+        avg: Mean cross-entropy over all B * L token positions.
+        last: Mean cross-entropy over the tokens of the final scale only.
+    """
+
+    # Validate the logits tensor.
+    if logits.ndim != 3:
+        raise ValueError("logits must have shape (B, L, V).")
+
+    # Ensure that at least one target scale is provided.
+    if len(R) == 0:
+        raise ValueError("R must contain at least one token map.")
+
+    B, L, V = logits.shape
+
+    # Validate and flatten each token map in row-major order.
+    flattened_targets = []
+
+    for r in R:
+
+        if r.ndim != 3:
+            raise ValueError("Each token map must have shape (B, h, h).")
+
+        if r.shape[0] != B:
+            raise ValueError("All token maps must match the logits batch size.")
+
+        if r.dtype != torch.long:
+            raise ValueError("Target token maps must have dtype torch.int64.")
+
+        # Flatten the spatial dimensions while preserving batch order.
+        # Shape: (B, h_k * h_k).
+        flattened_targets.append(r.reshape(B, -1))
+
+    # Concatenate all scale-wise target maps in their original order.
+    # Shape: (B, L).
+    targets = torch.cat(flattened_targets, dim=1)
+
+    # Verify that the target sequence matches the logits sequence.
+    if targets.shape[1] != L:
+        raise ValueError(
+            f"Logits sequence length ({L}) does not match "
+            f"the total number of target tokens ({targets.shape[1]})."
+        )
+
+    # Calculate the number of spatial positions in the final scale.
+    last_scale_tokens = R[-1].shape[1] * R[-1].shape[2]
+
+    # Compute cross-entropy independently for every token position.
+    # Reshape the logits into (B * L, V) and targets into (B * L).
+    token_losses = F.cross_entropy(
+        logits.reshape(B * L, V),
+        targets.reshape(B * L),
+        reduction="none"
+    ).reshape(B, L)
+
+    # Loss 1: Mean over all batches, scales and token positions.
+    avg = token_losses.mean()
+
+    # Loss 2: Mean over the token positions of the final scale only.
+    last = token_losses[:, -last_scale_tokens:].mean()
+
+    return avg, last
+
