@@ -21,6 +21,7 @@ python scaffold.py
 - [x] **9.** AdaLNBlock
 - [x] **10.** VARTransformer
 - [x] **11.** next_scale_loss
+- [x] **12.** var_generate
 
 ---
 

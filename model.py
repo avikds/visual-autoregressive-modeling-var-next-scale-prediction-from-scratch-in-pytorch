@@ -1167,3 +1167,242 @@ def next_scale_loss(logits, R):
 
     return avg, last
 
+# Step 12 - var_generate
+def topk_sample(logits, k, generator):
+    """
+    Sample token indices from the top-k predictions.
+
+    Args:
+        logits: Tensor of shape (..., V), containing vocabulary logits.
+        k: Number of highest-scoring vocabulary entries to retain.
+        generator: PyTorch random number generator.
+
+    Returns:
+        Tensor of shape (...), containing one sampled vocabulary
+        index for every row of logits.
+    """
+
+    # Validate the logits.
+    if logits.ndim < 1:
+        raise ValueError("logits must have at least one dimension.")
+
+    # Obtain the vocabulary size.
+    V = logits.shape[-1]
+
+    # Validate the top-k parameter.
+    if not isinstance(k, int) or isinstance(k, bool) or not 1 <= k <= V:
+        raise ValueError("k must be an integer between 1 and the vocabulary size.")
+
+    # Step 1: Retain the k largest logits for every row.
+    # top_logits and top_indices both have shape (..., k).
+    top_logits, top_indices = logits.topk(k, dim=-1)
+
+    # Step 2: Convert the retained logits into probabilities.
+    # Softmax is applied only over the selected k entries.
+    probs = torch.softmax(top_logits, dim=-1)
+
+    # Step 3: Flatten all rows so that multinomial sampling
+    # can sample one candidate from each row independently.
+    # Shape: (number_of_rows, k).
+    probs_flat = probs.reshape(-1, k)
+
+    # Draw one candidate index for every row.
+    # The sampled indices refer to positions within the top-k entries.
+    sampled_positions = torch.multinomial(
+        probs_flat,
+        num_samples=1,
+        generator=generator
+    ).squeeze(-1)
+
+    # Step 4: Recover the original vocabulary indices.
+    # Flatten the top-k vocabulary indices.
+    indices_flat = top_indices.reshape(-1, k)
+
+    # Select the actual vocabulary index corresponding to
+    # each sampled top-k position.
+    sampled_tokens = indices_flat.gather(
+        dim=1,
+        index=sampled_positions.unsqueeze(1)
+    ).squeeze(1)
+
+    # Restore the original leading dimensions.
+    # Output shape: logits.shape[:-1], dtype: torch.int64.
+    return sampled_tokens.reshape(logits.shape[:-1])
+
+
+def var_generate(model, vq, labels, top_k, generator, known=None, gen_masks=None):
+    """
+    Generate multi-scale token maps using Visual Autoregressive Modeling.
+
+    Generation proceeds from coarse to fine, making exactly one
+    Transformer call per scale.
+
+    Supports teacher forcing for image editing:
+        - Sampled tokens are retained where gen_masks[k] is True.
+        - Known tokens are retained everywhere else.
+
+    Args:
+        model: Trained VARTransformer.
+        vq: Trained MultiScaleVQVAE tokenizer.
+        labels: Integer class labels of shape (B,).
+        top_k: Number of vocabulary candidates used for sampling.
+        generator: PyTorch random number generator.
+        known: Optional list of K known token maps.
+        gen_masks: Optional list of K boolean masks indicating
+                   positions that should be generated.
+
+    Returns:
+        R: List of K generated token maps, where the k-th map
+           has shape (B, sizes[k], sizes[k]).
+    """
+
+    # Obtain the tokenizer's multi-scale configuration.
+    sizes = vq.sizes
+    K = len(sizes)
+
+    # Validate the scale configuration.
+    if K == 0:
+        raise ValueError("The tokenizer must contain at least one scale.")
+
+    if sizes[0] != 1:
+        raise ValueError("The first scale must have spatial size 1.")
+
+    # Validate class labels.
+    if labels.ndim != 1 or labels.dtype != torch.long:
+        raise ValueError("labels must be an int64 tensor of shape (B,).")
+
+    B = labels.shape[0]
+
+    # Teacher forcing requires both known token maps and generation masks.
+    if (known is None) != (gen_masks is None):
+        raise ValueError("known and gen_masks must either both be provided or both be None.")
+
+    if known is not None:
+        if len(known) != K or len(gen_masks) != K:
+            raise ValueError("known and gen_masks must each contain K maps.")
+
+    # Construct the block-wise causal attention mask.
+    # True means attention is allowed.
+    mask = block_causal_mask(sizes)
+
+    # Store the generated token maps.
+    R = []
+
+    # Generation does not require gradient computation.
+    with torch.no_grad():
+
+        # Generate one complete token map at each scale.
+        for k, h_k in enumerate(sizes):
+
+            # --------------------------------------------------
+            # Step 1: Construct inputs from previously generated scales.
+            # --------------------------------------------------
+            if len(R) > 0:
+
+                inputs = scale_inputs(
+                    R,
+                    vq.Z,
+                    vq.phis,
+                    sizes
+                )
+
+            else:
+                # At the first scale, only the class start token is used.
+                inputs = None
+
+            # --------------------------------------------------
+            # Step 2: Make exactly one Transformer call.
+            # --------------------------------------------------
+            logits = model(inputs, labels, mask)
+
+            # The Transformer predicts the first scale using
+            # its class start token at sequence position zero.
+            #
+            # For subsequent scales, prediction positions follow
+            # the previously constructed continuous input blocks.
+            #
+            # Block k begins at:
+            #   0                                  if k == 0
+            #   1 + sum(sizes[1:k] ** 2)           otherwise
+            if k == 0:
+                start = 0
+            else:
+                start = 1 + sum(
+                    s * s for s in sizes[1:k]
+                )
+
+            # Each scale contributes exactly h_k * h_k predictions.
+            end = start + h_k * h_k
+
+            # Retain only the logits belonging to the current scale.
+            # Shape: (B, h_k * h_k, V).
+            block_logits = logits[:, start:end, :]
+
+            # Verify that the expected number of predictions exists.
+            if block_logits.shape[1] != h_k * h_k:
+                raise ValueError(
+                    f"Incorrect logit slice at scale {k + 1}: "
+                    f"expected {h_k * h_k} positions, "
+                    f"received {block_logits.shape[1]}."
+                )
+
+            # --------------------------------------------------
+            # Step 3: Sample tokens for the current scale.
+            # --------------------------------------------------
+            sampled = topk_sample(
+                block_logits,
+                top_k,
+                generator
+            )
+
+            # Restore the two-dimensional spatial arrangement.
+            # Shape: (B, h_k, h_k).
+            r = sampled.reshape(B, h_k, h_k)
+
+            # --------------------------------------------------
+            # Step 4: Apply teacher forcing when requested.
+            # --------------------------------------------------
+            if known is not None:
+
+                # Verify the known token map dimensions.
+                if known[k].shape != r.shape:
+                    raise ValueError(
+                        f"known[{k}] must have shape {tuple(r.shape)}."
+                    )
+
+                # Verify the generation mask dimensions and dtype.
+                if gen_masks[k].shape != r.shape:
+                    raise ValueError(
+                        f"gen_masks[{k}] must have shape {tuple(r.shape)}."
+                    )
+
+                if gen_masks[k].dtype != torch.bool:
+                    raise ValueError(
+                        f"gen_masks[{k}] must have boolean dtype."
+                    )
+
+                # Move the known values and mask to the sampled tensor's
+                # device, maintaining the integer token representation.
+                known_k = known[k].to(
+                    device=r.device,
+                    dtype=torch.long
+                )
+
+                gen_mask_k = gen_masks[k].to(device=r.device)
+
+                # Keep sampled tokens where generation is permitted.
+                # Preserve the known tokens at every other position.
+                r = torch.where(
+                    gen_mask_k,
+                    r,
+                    known_k
+                )
+
+            # --------------------------------------------------
+            # Step 5: Append the current token map.
+            # --------------------------------------------------
+            R.append(r)
+
+    # Return all generated multi-scale token maps.
+    return R
+
