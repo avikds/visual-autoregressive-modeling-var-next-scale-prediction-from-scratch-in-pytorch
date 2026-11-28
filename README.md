@@ -19,6 +19,7 @@ python scaffold.py
 - [x] **7.** scale_inputs
 - [x] **8.** QKNormAttention
 - [x] **9.** AdaLNBlock
+- [x] **10.** VARTransformer
 
 ---
 

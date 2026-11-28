@@ -908,3 +908,186 @@ class AdaLNBlock(nn.Module):
         # Return the updated transformer representation.
         return x
 
+# Step 10 - VARTransformer
+class VARTransformer(nn.Module):
+    """
+    Class-conditional Visual Autoregressive Transformer.
+
+    Uses:
+        - Class embedding as the start token.
+        - Continuous inputs from previously reconstructed scales.
+        - Learned positional embeddings.
+        - Adaptive LayerNorm Transformer blocks.
+        - A vocabulary prediction head.
+
+    The model predicts the next-scale tokens across all positions.
+    """
+
+    def __init__(self, depth, width, heads, C, V, L, n_classes=10):
+        super().__init__()
+
+        # Store the number of classes and maximum sequence length.
+        self.n_classes = n_classes
+        self.L = L
+
+        # --------------------------------------------------
+        # 1. Class embedding
+        # --------------------------------------------------
+        # The additional embedding represents the "no class" condition.
+        # Valid class indices: 0, 1, ..., n_classes.
+        self.cls = nn.Embedding(n_classes + 1, width)
+
+        # --------------------------------------------------
+        # 2. Input projection
+        # --------------------------------------------------
+        # Projects continuous multi-scale feature vectors from
+        # dimension C to the Transformer dimension width.
+        self.inp = nn.Linear(C, width)
+
+        # --------------------------------------------------
+        # 3. Learned positional embeddings
+        # --------------------------------------------------
+        # One learnable positional embedding for every sequence position.
+        self.pos = nn.Parameter(
+            torch.randn(1, L, width) * 0.02
+        )
+
+        # --------------------------------------------------
+        # 4. Adaptive Transformer blocks
+        # --------------------------------------------------
+        # Every block is conditioned on the class embedding.
+        self.blocks = nn.ModuleList([
+            AdaLNBlock(width, heads)
+            for _ in range(depth)
+        ])
+
+        # --------------------------------------------------
+        # 5. Final LayerNorm
+        # --------------------------------------------------
+        # Adaptive scaling and shifting are provided separately
+        # by the conditioning vector.
+        self.ln = nn.LayerNorm(
+            width,
+            elementwise_affine=False
+        )
+
+        # --------------------------------------------------
+        # 6. Adaptive output conditioning
+        # --------------------------------------------------
+        # Generates two vectors:
+        # scale and bias, each of dimension width.
+        self.ada_out = nn.Linear(width, 2 * width)
+
+        # --------------------------------------------------
+        # 7. Vocabulary prediction head
+        # --------------------------------------------------
+        # Predicts a probability distribution over V codebook tokens.
+        self.head = nn.Linear(width, V)
+
+    def forward(self, x_in, labels, mask):
+        """
+        Perform class-conditional next-scale prediction.
+
+        Args:
+            x_in:
+                None, or a continuous input tensor of shape
+                (B, n - 1, C), representing previously reconstructed
+                coarser scales.
+
+            labels:
+                Integer class labels of shape (B,).
+                The index n_classes represents the "no class" condition.
+
+            mask:
+                Boolean block-wise causal attention mask of shape
+                (L, L), where True indicates allowed attention.
+
+        Returns:
+            Logits of shape (B, n, V), representing token predictions
+            for every position in the current sequence.
+        """
+
+        # Validate the class labels.
+        if labels.ndim != 1:
+            raise ValueError("labels must have shape (B,).")
+
+        if labels.dtype != torch.long:
+            raise ValueError("labels must have dtype torch.int64.")
+
+        # Step 1: Obtain the class-conditioned start token.
+        # Shape: (B, width).
+        c = self.cls(labels)
+
+        # Add a sequence dimension.
+        # Shape: (B, 1, width).
+        start_token = c.unsqueeze(1)
+
+        # Step 2: Construct the input sequence.
+        if x_in is None:
+
+            # During the first prediction scale, only the class
+            # embedding is available as the start token.
+            x = start_token
+
+        else:
+
+            # Validate the continuous input tensor.
+            if x_in.ndim != 3:
+                raise ValueError(
+                    "x_in must have shape (B, n - 1, C)."
+                )
+
+            if x_in.shape[0] != labels.shape[0]:
+                raise ValueError(
+                    "x_in and labels must have the same batch size."
+                )
+
+            # Project continuous multi-scale inputs into Transformer width.
+            # Shape: (B, n - 1, width).
+            projected_input = self.inp(x_in)
+
+            # Concatenate the class start token with the continuous inputs.
+            # Final shape: (B, n, width).
+            x = torch.cat(
+                [start_token, projected_input],
+                dim=1
+            )
+
+        # Determine the actual sequence length.
+        n = x.shape[1]
+
+        if n > self.L:
+            raise ValueError(
+                "Sequence length exceeds the configured maximum length L."
+            )
+
+        # Step 3: Add learned positional embeddings.
+        # Only the first n positional embeddings are used.
+        x = x + self.pos[:, :n]
+
+        # Step 4: Run all adaptive Transformer blocks.
+        # Each block receives the class embedding as its condition
+        # and the corresponding portion of the causal attention mask.
+        mask_n = mask[:n, :n]
+
+        for block in self.blocks:
+            x = block(x, c, mask_n)
+
+        # Step 5: Generate adaptive output scale and bias.
+        # The class embedding is passed through SiLU and the
+        # adaptive output projection.
+        s, b = self.ada_out(F.silu(c)).chunk(2, dim=-1)
+
+        # Add a sequence dimension for broadcasting.
+        s = s.unsqueeze(1)
+        b = b.unsqueeze(1)
+
+        # Step 6: Apply final adaptive LayerNorm.
+        x = self.ln(x) * (1.0 + s) + b
+
+        # Step 7: Predict logits over the shared codebook vocabulary.
+        # Output shape: (B, n, V).
+        logits = self.head(x)
+
+        return logits
+
