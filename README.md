@@ -11,6 +11,7 @@ python scaffold.py
 ## Steps
 
 - [x] **1.** resize_map
+- [x] **2.** quantize
 
 ---
 
