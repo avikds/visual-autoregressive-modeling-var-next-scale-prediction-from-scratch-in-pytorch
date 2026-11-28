@@ -584,3 +584,91 @@ def block_causal_mask(sizes):
 
     return mask
 
+# Step 7 - scale_inputs
+def scale_inputs(R, Z, phis, sizes):
+    """
+    Construct continuous transformer inputs from previous scales.
+
+    Args:
+        R: List of token maps [r_1, r_2, ..., r_K], or a prefix.
+           Each token map has shape (B, h_k, h_k).
+        Z: Shared codebook of shape (V, C).
+        phis: List of K scale-specific transformations.
+        sizes: Increasing list of spatial resolutions, with sizes[0] = 1.
+
+    Returns:
+        Tensor of shape (B, n, C), where n is the total number
+        of positions across the predicted scales.
+
+        Each position contains the reconstructed feature vector
+        obtained from all previously available coarser scales.
+    """
+
+    # Validate the scale configuration.
+    if len(sizes) == 0:
+        raise ValueError("At least one scale must be provided.")
+
+    if sizes[0] != 1:
+        raise ValueError("The first scale size must be 1.")
+
+    if len(phis) != len(sizes):
+        raise ValueError("The number of phis must match the number of scales.")
+
+    if len(R) == 0:
+        raise ValueError("At least one token map must be provided.")
+
+    if len(R) > len(sizes):
+        raise ValueError("The number of token maps cannot exceed the number of scales.")
+
+    # Determine how many previous scales can contribute to
+    # the inputs of subsequent prediction blocks.
+    #
+    # The final scale is excluded because there is no later
+    # scale that needs its reconstructed representation.
+    num_partial = min(len(R), len(sizes) - 1)
+
+    # Handle the special case where there is no subsequent scale.
+    if num_partial == 0:
+        B = R[0].shape[0]
+        C = Z.shape[1]
+        return Z.new_empty((B, 0, C))
+
+    # Decode the available token maps progressively.
+    # partial[j - 1] contains the reconstruction after the
+    # first j scales.
+    _, partial = msvq_decode(
+        R[:num_partial],
+        Z,
+        phis,
+        sizes
+    )
+
+    # Store the continuous input sequence for each prediction scale.
+    inputs = []
+
+    # Build inputs for scales 2 through num_partial + 1.
+    for j, f_hat in enumerate(partial, start=1):
+
+        # Resize the partial reconstruction to the resolution
+        # of the next scale.
+        # Shape: (B, C, sizes[j], sizes[j]).
+        resized = resize_map(f_hat, sizes[j])
+
+        # Convert the feature map from (B, C, h, h) to
+        # (B, h, h, C), then flatten the spatial dimensions.
+        #
+        # Row-major ordering is preserved.
+        # Shape: (B, sizes[j] ** 2, C).
+        flattened = resized.permute(0, 2, 3, 1).reshape(
+            resized.shape[0],
+            sizes[j] ** 2,
+            resized.shape[1]
+        )
+
+        # Append the continuous inputs for this prediction block.
+        inputs.append(flattened)
+
+    # Concatenate all scale-wise inputs along the sequence dimension.
+    # Final shape: (B, n, C).
+    return torch.cat(inputs, dim=1)
+
