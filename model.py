@@ -521,3 +521,66 @@ class MultiScaleVQVAE(nn.Module):
 
         return im_hat, loss, R
 
+# Step 6 - block_causal_mask
+def block_causal_mask(sizes):
+    """
+    Construct the block-wise causal attention mask for VAR.
+
+    Args:
+        sizes: List of spatial resolutions [h_1, h_2, ..., h_K]
+               corresponding to the multi-scale token maps.
+
+    Returns:
+        A boolean tensor of shape (L, L), where:
+            L = sum(h_k ** 2)
+
+        mask[i, j] is True if position i is allowed to
+        attend to position j.
+
+        A position can attend to:
+            - All positions in earlier blocks.
+            - All positions in its own block.
+
+        A position cannot attend to later blocks.
+    """
+
+    # Convert sizes to a list for consistent processing.
+    sizes = list(sizes)
+
+    # Validate that at least one scale is provided.
+    if len(sizes) == 0:
+        raise ValueError("At least one scale must be provided.")
+
+    # Ensure all spatial resolutions are positive integers.
+    if any(not isinstance(h, int) or isinstance(h, bool) or h <= 0
+           for h in sizes):
+        raise ValueError("All scale sizes must be positive integers.")
+
+    # Assign a block index to every token position.
+    #
+    # Each scale h_k contains h_k * h_k token positions.
+    # All positions belonging to the same scale receive
+    # the same block index.
+    #
+    # Example: sizes = [1, 2]
+    # block_ids = [0, 1, 1, 1, 1]
+    block_ids = torch.tensor(
+        [
+            k
+            for k, h in enumerate(sizes)
+            for _ in range(h * h)
+        ],
+        dtype=torch.long
+    )
+
+    # Construct the block-wise causal attention mask.
+    #
+    # mask[i, j] is True exactly when:
+    # block(j) <= block(i).
+    #
+    # This allows attention to all earlier blocks and
+    # every position within the current block.
+    mask = block_ids[:, None] >= block_ids[None, :]
+
+    return mask
+

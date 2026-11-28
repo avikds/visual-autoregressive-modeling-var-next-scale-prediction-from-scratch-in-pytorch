@@ -15,6 +15,7 @@ python scaffold.py
 - [x] **3.** msvq_encode
 - [x] **4.** msvq_decode
 - [x] **5.** MultiScaleVQVAE
+- [x] **6.** block_causal_mask
 
 ---
 
