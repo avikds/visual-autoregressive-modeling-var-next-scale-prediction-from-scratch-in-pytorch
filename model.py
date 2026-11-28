@@ -791,3 +791,120 @@ class QKNormAttention(nn.Module):
         # Step 9: Apply the final output projection.
         return self.proj(out)
 
+# Step 9 - AdaLNBlock
+class AdaLNBlock(nn.Module):
+    """
+    Transformer block with Adaptive Layer Normalization (AdaLN).
+
+    The conditioning vector generates six adaptive parameters:
+        gamma1, scale1, bias1,
+        gamma2, scale2, bias2.
+
+    These parameters control the attention and MLP sublayers,
+    including their residual connections.
+    """
+
+    def __init__(self, width, heads):
+        super().__init__()
+
+        # Multi-head self-attention with normalized queries and keys.
+        self.attn = QKNormAttention(width, heads)
+
+        # Feed-forward network (MLP).
+        # Expands the feature dimension by a factor of four,
+        # applies GELU activation, and projects back to width.
+        self.mlp = nn.Sequential(
+            nn.Linear(width, 4 * width),
+            nn.GELU(approximate="tanh"),
+            nn.Linear(4 * width, width)
+        )
+
+        # Adaptive conditioning layer.
+        # Produces six vectors of dimension width:
+        # gamma1, scale1, bias1, gamma2, scale2, bias2.
+        self.ada = nn.Linear(width, 6 * width)
+
+        # Layer normalization without learnable affine parameters.
+        # Scale and shift are provided dynamically by the conditioning vector.
+        self.ln1 = nn.LayerNorm(width, elementwise_affine=False)
+        self.ln2 = nn.LayerNorm(width, elementwise_affine=False)
+
+    def forward(self, x, cond, mask=None):
+        """
+        Apply an adaptive Transformer block.
+
+        Args:
+            x: Input tensor of shape (B, L, width).
+            cond: Conditioning tensor of shape (B, width).
+            mask: Optional boolean attention mask of shape (L, L).
+
+        Returns:
+            Updated tensor of shape (B, L, width).
+        """
+
+        # Validate input dimensions.
+        if x.ndim != 3:
+            raise ValueError("x must have shape (B, L, width).")
+
+        if cond.ndim != 2:
+            raise ValueError("cond must have shape (B, width).")
+
+        if x.shape[0] != cond.shape[0]:
+            raise ValueError("x and cond must have the same batch size.")
+
+        if x.shape[-1] != cond.shape[-1]:
+            raise ValueError("x and cond must have the same feature width.")
+
+        # Step 1: Apply SiLU activation to the conditioning vector
+        # and generate six adaptive parameter vectors.
+        #
+        # Each vector has shape (B, width).
+        gamma1, scale1, bias1, gamma2, scale2, bias2 = (
+            self.ada(F.silu(cond)).chunk(6, dim=-1)
+        )
+
+        # Add a sequence dimension so the conditioning parameters
+        # are shared across all L positions.
+        gamma1 = gamma1.unsqueeze(1)
+        scale1 = scale1.unsqueeze(1)
+        bias1 = bias1.unsqueeze(1)
+
+        gamma2 = gamma2.unsqueeze(1)
+        scale2 = scale2.unsqueeze(1)
+        bias2 = bias2.unsqueeze(1)
+
+        # --------------------------------------------------
+        # Step 2: Adaptive LayerNorm followed by attention.
+        # --------------------------------------------------
+
+        # Normalize the input without learnable affine parameters.
+        x_norm = self.ln1(x)
+
+        # Apply condition-dependent scaling and shifting.
+        x_norm = x_norm * (1.0 + scale1) + bias1
+
+        # Apply normalized multi-head self-attention.
+        attn_out = self.attn(x_norm, mask=mask)
+
+        # Apply condition-dependent residual gating.
+        x = x + gamma1 * attn_out
+
+        # --------------------------------------------------
+        # Step 3: Adaptive LayerNorm followed by the MLP.
+        # --------------------------------------------------
+
+        # Normalize the updated representation.
+        x_norm = self.ln2(x)
+
+        # Apply condition-dependent scaling and shifting.
+        x_norm = x_norm * (1.0 + scale2) + bias2
+
+        # Apply the feed-forward network.
+        mlp_out = self.mlp(x_norm)
+
+        # Apply condition-dependent residual gating.
+        x = x + gamma2 * mlp_out
+
+        # Return the updated transformer representation.
+        return x
+

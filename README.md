@@ -18,6 +18,7 @@ python scaffold.py
 - [x] **6.** block_causal_mask
 - [x] **7.** scale_inputs
 - [x] **8.** QKNormAttention
+- [x] **9.** AdaLNBlock
 
 ---
 
