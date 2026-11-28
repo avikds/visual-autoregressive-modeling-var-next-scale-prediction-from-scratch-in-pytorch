@@ -267,3 +267,104 @@ def msvq_encode(f, Z, phis, sizes):
     # Return all scale-wise token maps and the final residual.
     return R, residual
 
+# Step 4 - msvq_decode
+def msvq_decode(R, Z, phis, sizes):
+    """
+    Multi-scale residual vector quantization reconstruction.
+
+    Args:
+        R: List of token maps [r_1, r_2, ..., r_K].
+           Each r_k has shape (B, h_k, h_k).
+           R may contain all K token maps or only a prefix.
+        Z: Shared codebook of shape (V, C).
+        phis: List of K callable transformations, each mapping
+              a feature map of shape (B, C, H, H) to the same shape.
+        sizes: Increasing list of spatial resolutions.
+               The final size specifies the original resolution H.
+
+    Returns:
+        f_hat: Reconstructed feature map of shape (B, C, H, H).
+        partial: List containing the reconstruction after each scale.
+                 partial[k] represents the reconstruction after
+                 processing the first k + 1 token maps.
+    """
+
+    # Validate the codebook.
+    if Z.ndim != 2:
+        raise ValueError("Z must have shape (V, C).")
+
+    # Ensure that at least one scale is provided.
+    if len(sizes) == 0:
+        raise ValueError("At least one scale must be provided.")
+
+    # Each scale must have a corresponding transformation.
+    if len(phis) != len(sizes):
+        raise ValueError("The number of phis must match the number of scales.")
+
+    # R may contain all scales or only a prefix of the scales.
+    if len(R) == 0:
+        raise ValueError("At least one token map must be provided.")
+
+    if len(R) > len(sizes):
+        raise ValueError("The number of token maps cannot exceed the number of scales.")
+
+    # Validate the scale sizes.
+    if any(not isinstance(s, int) or isinstance(s, bool) or s <= 0
+           for s in sizes):
+        raise ValueError("All scale sizes must be positive integers.")
+
+    if any(sizes[k] >= sizes[k + 1] for k in range(len(sizes) - 1)):
+        raise ValueError("Scale sizes must be strictly increasing.")
+
+    # The final scale represents the original feature map resolution.
+    H = sizes[-1]
+
+    # The scales must be compatible with resize_map.
+    if any(H % size != 0 for size in sizes):
+        raise ValueError("Every scale size must divide the final resolution H.")
+
+    # Obtain batch size and channel count.
+    B = R[0].shape[0]
+    C = Z.shape[1]
+
+    # Initialize the reconstructed feature map with zeros.
+    # Shape: (B, C, H, H).
+    f_hat = Z.new_zeros((B, C, H, H))
+
+    # Store intermediate reconstructions after each scale.
+    partial = []
+
+    # Process token maps from coarsest to finest.
+    for k, (r_k, phi_k, size) in enumerate(zip(R, phis, sizes)):
+
+        # Verify the token map dimensions.
+        if r_k.ndim != 3 or r_k.shape != (B, size, size):
+            raise ValueError(
+                f"Token map {k + 1} must have shape "
+                f"({B}, {size}, {size})."
+            )
+
+        # Step 1: Retrieve codebook vectors using the token indices.
+        # Shape: (B, C, h_k, h_k).
+        z_k = lookup(Z, r_k)
+
+        # Step 2: Resize the retrieved feature map to the original
+        # feature map resolution.
+        # Shape: (B, C, H, H).
+        z_k = resize_map(z_k, H)
+
+        # Step 3: Apply the corresponding scale-specific transformation.
+        # Shape: (B, C, H, H).
+        reconstructed_scale = phi_k(z_k)
+
+        # Step 4: Add the current scale's contribution to the
+        # reconstructed feature map.
+        f_hat = f_hat + reconstructed_scale
+
+        # Save the reconstruction after processing this scale.
+        # A new list entry is created for every intermediate result.
+        partial.append(f_hat)
+
+    # Return the final reconstruction and all intermediate results.
+    return f_hat, partial
+
