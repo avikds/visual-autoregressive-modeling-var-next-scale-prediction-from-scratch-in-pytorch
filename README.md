@@ -14,6 +14,7 @@ python scaffold.py
 - [x] **2.** quantize
 - [x] **3.** msvq_encode
 - [x] **4.** msvq_decode
+- [x] **5.** MultiScaleVQVAE
 
 ---
 

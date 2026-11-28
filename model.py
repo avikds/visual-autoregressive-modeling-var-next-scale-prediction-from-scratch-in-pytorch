@@ -368,3 +368,156 @@ def msvq_decode(R, Z, phis, sizes):
     # Return the final reconstruction and all intermediate results.
     return f_hat, partial
 
+# Step 5 - MultiScaleVQVAE
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class MultiScaleVQVAE(nn.Module):
+    """
+    Multi-Scale Vector Quantized Variational Autoencoder.
+
+    Combines an encoder, a shared codebook, multi-scale residual
+    quantization, scale-specific convolutions, and a decoder.
+
+    The forward method returns:
+        im_hat: Reconstructed image.
+        loss: Combined image reconstruction and feature reconstruction loss.
+        R: List of multi-scale token maps.
+    """
+
+    def __init__(self, sizes=(1, 2, 4, 8), V=128, C=16, hidden=32):
+        super().__init__()
+
+        # Store the multi-scale configuration.
+        self.sizes = list(sizes)
+        self.V = V
+        self.C = C
+
+        # --------------------------------------------------
+        # Encoder: 16 x 16 image -> 8 x 8 feature map
+        # --------------------------------------------------
+        self.enc = nn.Sequential(
+            nn.Conv2d(1, hidden, 4, stride=2, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(hidden, hidden, 3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(hidden, C, 1)
+        )
+
+        # --------------------------------------------------
+        # Decoder: 8 x 8 feature map -> 16 x 16 image
+        # --------------------------------------------------
+        self.dec = nn.Sequential(
+            nn.Conv2d(C, hidden, 3, padding=1),
+            nn.SiLU(),
+            nn.ConvTranspose2d(hidden, hidden, 4, stride=2, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(hidden, 1, 3, padding=1)
+        )
+
+        # --------------------------------------------------
+        # Shared learnable codebook
+        # Shape: (V, C)
+        # --------------------------------------------------
+        self.Z = nn.Parameter(torch.randn(V, C) * 0.1)
+
+        # --------------------------------------------------
+        # Scale-specific transformations phi_k.
+        # One convolutional layer for each quantization scale.
+        # Each preserves the feature map dimensions.
+        # --------------------------------------------------
+        self.phis = nn.ModuleList([
+            nn.Conv2d(C, C, 3, padding=1)
+            for _ in self.sizes
+        ])
+
+    def encode(self, im):
+        """
+        Encode an input image into multi-scale token maps.
+
+        Args:
+            im: Input image of shape (B, 1, 16, 16).
+
+        Returns:
+            R: List of K token maps at increasing spatial resolutions.
+        """
+
+        # Extract the encoder feature map.
+        f = self.enc(im)
+
+        # Apply multi-scale residual quantization.
+        R, _ = msvq_encode(f, self.Z, self.phis, self.sizes)
+
+        return R
+
+    def decode(self, R):
+        """
+        Decode multi-scale token maps into an image.
+
+        Args:
+            R: List of multi-scale token maps.
+
+        Returns:
+            Reconstructed image of shape (B, 1, 16, 16).
+        """
+
+        # Reconstruct the quantized feature map from the token maps.
+        f_hat, _ = msvq_decode(R, self.Z, self.phis, self.sizes)
+
+        # Convert the reconstructed feature map into an image.
+        return self.dec(f_hat)
+
+    def forward(self, im):
+        """
+        Complete forward pass of the multi-scale VQ-VAE.
+
+        Args:
+            im: Input image of shape (B, 1, 16, 16).
+
+        Returns:
+            im_hat: Reconstructed image.
+            loss: Combined reconstruction loss.
+            R: Multi-scale token maps.
+        """
+
+        # Step 1: Extract the original encoder feature map.
+        f = self.enc(im)
+
+        # Step 2: Generate token maps using a detached feature map.
+        # The discrete quantization indices do not carry gradients.
+        R, _ = msvq_encode(
+            f.detach(),
+            self.Z,
+            self.phis,
+            self.sizes
+        )
+
+        # Step 3: Reconstruct the quantized feature map.
+        f_hat, _ = msvq_decode(
+            R,
+            self.Z,
+            self.phis,
+            self.sizes
+        )
+
+        # Step 4: Apply the straight-through estimator.
+        # Forward value equals f_hat, while gradients flow through f.
+        f_st = f + (f_hat - f).detach()
+
+        # Step 5: Decode the straight-through feature representation.
+        im_hat = self.dec(f_st)
+
+        # Step 6: Calculate the combined reconstruction loss.
+        # Image-level reconstruction loss.
+        image_loss = F.mse_loss(im_hat, im)
+
+        # Feature-level reconstruction loss.
+        feature_loss = F.mse_loss(f_hat, f)
+
+        # Total training objective.
+        loss = image_loss + feature_loss
+
+        return im_hat, loss, R
+
