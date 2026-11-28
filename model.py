@@ -7,6 +7,8 @@ Assembled from your step-by-step solutions.
 import numpy as np
 
 # Step 1 - resize_map
+import math
+
 def resize_map(x, size):
     """
     Resize a (B, C, h, h) feature map to (B, C, size, size).
